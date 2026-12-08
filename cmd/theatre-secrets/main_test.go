@@ -1,11 +1,90 @@
 package main
 
 import (
+	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/hashicorp/vault/api"
 )
+
+func TestRetry(t *testing.T) {
+	transient := errors.New("context deadline exceeded")
+
+	t.Run("succeeds once a transient failure clears", func(t *testing.T) {
+		calls := 0
+		err := retry(3, time.Millisecond, nil, func() error {
+			calls++
+			if calls < 3 {
+				return transient
+			}
+			return nil
+		})
+
+		if err != nil {
+			t.Fatalf("expected success, got %v", err)
+		}
+		if calls != 3 {
+			t.Fatalf("expected 3 calls, got %d", calls)
+		}
+	})
+
+	t.Run("returns the last error once attempts are exhausted", func(t *testing.T) {
+		calls := 0
+		err := retry(3, time.Millisecond, nil, func() error {
+			calls++
+			return transient
+		})
+
+		if !errors.Is(err, transient) {
+			t.Fatalf("expected %v, got %v", transient, err)
+		}
+		if calls != 3 {
+			t.Fatalf("expected 3 calls, got %d", calls)
+		}
+	})
+
+	t.Run("does not retry after a success", func(t *testing.T) {
+		calls := 0
+		err := retry(3, time.Hour, nil, func() error {
+			calls++
+			return nil
+		})
+
+		if err != nil || calls != 1 {
+			t.Fatalf("expected one successful call, got %d calls and %v", calls, err)
+		}
+	})
+
+	t.Run("reports each retry with the attempt number and error", func(t *testing.T) {
+		var retried []int
+		_ = retry(3, time.Millisecond, func(attempt int, err error) {
+			if !errors.Is(err, transient) {
+				t.Fatalf("expected %v, got %v", transient, err)
+			}
+			retried = append(retried, attempt)
+		}, func() error {
+			return transient
+		})
+
+		if len(retried) != 2 || retried[0] != 1 || retried[1] != 2 {
+			t.Fatalf("expected retries after attempts [1 2], got %v", retried)
+		}
+	})
+
+	t.Run("treats fewer than one attempt as a single attempt", func(t *testing.T) {
+		calls := 0
+		_ = retry(0, time.Millisecond, nil, func() error {
+			calls++
+			return transient
+		})
+
+		if calls != 1 {
+			t.Fatalf("expected 1 call, got %d", calls)
+		}
+	})
+}
 
 func TestExtractSecretValue(t *testing.T) {
 	testCases := []struct {

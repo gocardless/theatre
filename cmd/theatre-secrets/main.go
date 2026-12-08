@@ -202,17 +202,23 @@ func mainError(ctx context.Context, command string) (err error) {
 		for key := range keysToFetch {
 			path := path.Join(execVaultOptions.PathPrefix, key)
 
-			start := time.Now()
-			resp, err := client.Logical().Read(path)
+			var resp *api.Secret
+			err := retry(execVaultOptions.MaxAttempts, execVaultOptions.RetryBackoff, logRetry("vault_kv_request.retry", "path", path), func() error {
+				start := time.Now()
+				var readErr error
+				resp, readErr = client.Logical().Read(path)
 
-			// Use verbosity 1, which is equal to debug level
-			logger.V(1).Info(
-				"vault request finished",
-				"event", "vault_kv_request.finished",
-				"path", path,
-				"duration", time.Since(start).Seconds(),
-				"outcome", outcome(err),
-			)
+				// Use verbosity 1, which is equal to debug level
+				logger.V(1).Info(
+					"vault request finished",
+					"event", "vault_kv_request.finished",
+					"path", path,
+					"duration", time.Since(start).Seconds(),
+					"outcome", outcome(readErr),
+				)
+
+				return readErr
+			})
 
 			if err != nil {
 				return errors.Wrap(err, "failed to retrieve secret value from Vault")
@@ -363,6 +369,8 @@ type vaultOptions struct {
 	AuthBackendRole       string
 	PathPrefix            string
 	Timeout               time.Duration
+	MaxAttempts           int
+	RetryBackoff          time.Duration
 }
 
 func newVaultOptions(cmd *kingpin.CmdClause) *vaultOptions {
@@ -376,6 +384,8 @@ func newVaultOptions(cmd *kingpin.CmdClause) *vaultOptions {
 	cmd.Flag("vault-insecure-skip-verify", "Skip TLS certificate verification when connecting to Vault").Default("false").BoolVar(&opt.InsecureSkipVerify)
 	cmd.Flag("vault-path-prefix", "Path prefix to read Vault secret from").Default("").StringVar(&opt.PathPrefix)
 	cmd.Flag("vault-http-timeout", "Timeout in seconds when making requests to vault").Default("2s").DurationVar(&opt.Timeout)
+	cmd.Flag("vault-max-attempts", "Attempts per Vault request (login or secret read) before giving up; each attempt gets its own vault-http-timeout").Default("3").IntVar(&opt.MaxAttempts)
+	cmd.Flag("vault-retry-backoff", "Wait before the first retry of a failed Vault request, doubling on each further retry").Default("1s").DurationVar(&opt.RetryBackoff)
 
 	return opt
 }
@@ -419,6 +429,41 @@ func (o *vaultOptions) Decorate(logger logr.Logger) logr.Logger {
 	)
 }
 
+// retry calls fn up to attempts times, waiting backoff before the first retry and
+// doubling the wait each time after that. It returns nil on the first success, or the
+// last error. A single slow Vault response used to abort the whole container start;
+// retrying gives each attempt a fresh timeout instead.
+func retry(attempts int, backoff time.Duration, onRetry func(attempt int, err error), fn func() error) error {
+	if attempts < 1 {
+		attempts = 1
+	}
+
+	var err error
+	for attempt := 1; attempt <= attempts; attempt++ {
+		if err = fn(); err == nil {
+			return nil
+		}
+
+		if attempt < attempts {
+			if onRetry != nil {
+				onRetry(attempt, err)
+			}
+			time.Sleep(backoff * time.Duration(1<<(attempt-1)))
+		}
+	}
+
+	return err
+}
+
+func logRetry(event string, keysAndValues ...interface{}) func(attempt int, err error) {
+	return func(attempt int, err error) {
+		logger.Info(
+			"retrying vault request",
+			append([]interface{}{"event", event, "attempt", attempt, "error", err.Error()}, keysAndValues...)...,
+		)
+	}
+}
+
 // Login uses the kubernetes service account token to authenticate against the Vault
 // server. The Vault server is configured with a specific authentication backend that can
 // validate the service account token we provide is valid. We are asking Vault to assign
@@ -435,16 +480,22 @@ func (o *vaultOptions) Login(jwt string) (string, error) {
 		"role": o.AuthBackendRole,
 	})
 
-	start := time.Now()
-	resp, err := client.RawRequest(req)
+	var resp *api.Response
+	err = retry(o.MaxAttempts, o.RetryBackoff, logRetry("vault_login_request.retry"), func() error {
+		start := time.Now()
+		var loginErr error
+		resp, loginErr = client.RawRequest(req)
 
-	// Use verbosity 1, which is equal to debug level
-	logger.V(1).Info(
-		"Vault login finished",
-		"event", "vault_login_request.finished",
-		"duration", time.Since(start).Seconds(),
-		"outcome", outcome(err),
-	)
+		// Use verbosity 1, which is equal to debug level
+		logger.V(1).Info(
+			"Vault login finished",
+			"event", "vault_login_request.finished",
+			"duration", time.Since(start).Seconds(),
+			"outcome", outcome(loginErr),
+		)
+
+		return loginErr
+	})
 
 	if err != nil {
 		return "", errors.Wrap(err, "failed to perform login POST request against Vault auth backend mount")

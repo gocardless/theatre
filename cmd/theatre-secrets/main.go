@@ -10,6 +10,7 @@ import (
 	"path"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -17,6 +18,7 @@ import (
 	"github.com/go-logr/logr"
 	"github.com/hashicorp/vault/api"
 	"github.com/pkg/errors"
+	"golang.org/x/sync/errgroup"
 	"gopkg.in/yaml.v2"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"
@@ -201,9 +203,12 @@ func mainError(ctx context.Context, command string) (err error) {
 			}
 		}
 
-		secretEnv := environment{}
-
+		keys := make([]string, 0, len(keysToFetch))
 		for key := range keysToFetch {
+			keys = append(keys, key)
+		}
+
+		secretEnv, err := fetchSecrets(keys, execVaultOptions.Concurrency, func(key string) (string, error) {
 			path := path.Join(execVaultOptions.PathPrefix, key)
 
 			start := time.Now()
@@ -219,18 +224,17 @@ func mainError(ctx context.Context, command string) (err error) {
 			)
 
 			if err != nil {
-				return errors.Wrap(err, "failed to retrieve secret value from Vault")
+				return "", errors.Wrap(err, "failed to retrieve secret value from Vault")
 			}
 
 			if resp == nil {
-				return errors.Errorf("no secret data found at Vault KV path: %s", path)
+				return "", errors.Errorf("no secret data found at Vault KV path: %s", path)
 			}
 
-			value, err := extractSecretValue(resp, path)
-			if err != nil {
-				return err
-			}
-			secretEnv[key] = value
+			return extractSecretValue(resp, path)
+		})
+		if err != nil {
+			return err
 		}
 
 		// Set all our environment variables which will proxy through to our exec'd process
@@ -368,6 +372,7 @@ type vaultOptions struct {
 	PathPrefix            string
 	Timeout               time.Duration
 	MaxAttempts           int
+	Concurrency           int
 }
 
 func newVaultOptions(cmd *kingpin.CmdClause) *vaultOptions {
@@ -382,6 +387,7 @@ func newVaultOptions(cmd *kingpin.CmdClause) *vaultOptions {
 	cmd.Flag("vault-path-prefix", "Path prefix to read Vault secret from").Default("").StringVar(&opt.PathPrefix)
 	cmd.Flag("vault-http-timeout", "Timeout in seconds when making requests to vault").Default("2s").DurationVar(&opt.Timeout)
 	cmd.Flag("vault-max-attempts", "Attempts per Vault request (login or secret read), each with its own vault-http-timeout; 0 keeps the Vault client default of up to 3 attempts within one vault-http-timeout").Default("0").IntVar(&opt.MaxAttempts)
+	cmd.Flag("vault-concurrency", "Secrets to read from Vault at the same time").Default("1").IntVar(&opt.Concurrency)
 
 	return opt
 }
@@ -433,6 +439,52 @@ func (o *vaultOptions) Decorate(logger logr.Logger) logr.Logger {
 		"backend", o.AuthBackendMountPoint,
 		"role", o.AuthBackendRole,
 	)
+}
+
+// fetchSecrets calls read for every key, with at most concurrency reads in flight, and
+// returns the values by key. Reading one at a time made a container start take minutes
+// when Vault was slow. Once a read fails no further reads start, and its error is returned.
+func fetchSecrets(keys []string, concurrency int, read func(key string) (string, error)) (map[string]string, error) {
+	if concurrency < 1 {
+		concurrency = 1
+	}
+
+	var (
+		mu     sync.Mutex
+		values = make(map[string]string, len(keys))
+	)
+
+	group, ctx := errgroup.WithContext(context.Background())
+	group.SetLimit(concurrency)
+
+	for _, key := range keys {
+		if ctx.Err() != nil {
+			break
+		}
+
+		group.Go(func() error {
+			if ctx.Err() != nil {
+				return nil
+			}
+
+			value, err := read(key)
+			if err != nil {
+				return err
+			}
+
+			mu.Lock()
+			values[key] = value
+			mu.Unlock()
+
+			return nil
+		})
+	}
+
+	if err := group.Wait(); err != nil {
+		return nil, err
+	}
+
+	return values, nil
 }
 
 // logFailedAttempts logs every Vault request attempt that errors or gets a 5xx response,
@@ -517,9 +569,13 @@ type Config struct {
 // the only per-workload control. Unset values keep the flag values.
 type vaultConfig struct {
 	MaxAttempts int `yaml:"max_attempts"`
+	Concurrency int `yaml:"concurrency"`
 }
 
 func (o *vaultOptions) applyConfig(c vaultConfig) {
+	if c.Concurrency > 0 {
+		o.Concurrency = c.Concurrency
+	}
 	if c.MaxAttempts > 0 {
 		o.MaxAttempts = c.MaxAttempts
 	}

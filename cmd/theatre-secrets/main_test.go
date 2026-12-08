@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -157,12 +158,12 @@ func TestLoadConfigFromFileVaultSettings(t *testing.T) {
 	}
 
 	t.Run("reads retry settings from the vault block", func(t *testing.T) {
-		cfg, err := loadConfigFromFile(write(t, "environment:\n  FOO: bar\nvault:\n  max_attempts: 5\n"))
+		cfg, err := loadConfigFromFile(write(t, "environment:\n  FOO: bar\nvault:\n  max_attempts: 5\n  concurrency: 8\n"))
 		if err != nil {
 			t.Fatalf("expected no error, got %v", err)
 		}
-		if cfg.Vault.MaxAttempts != 5 {
-			t.Fatalf("expected 5 attempts, got %+v", cfg.Vault)
+		if cfg.Vault.MaxAttempts != 5 || cfg.Vault.Concurrency != 8 {
+			t.Fatalf("expected 5 attempts and 8 concurrent reads, got %+v", cfg.Vault)
 		}
 	})
 
@@ -179,20 +180,94 @@ func TestLoadConfigFromFileVaultSettings(t *testing.T) {
 
 func TestVaultOptionsApplyConfig(t *testing.T) {
 	t.Run("config file settings override the flags", func(t *testing.T) {
-		opts := &vaultOptions{MaxAttempts: 2}
-		opts.applyConfig(vaultConfig{MaxAttempts: 5})
+		opts := &vaultOptions{MaxAttempts: 2, Concurrency: 1}
+		opts.applyConfig(vaultConfig{MaxAttempts: 5, Concurrency: 8})
 
-		if opts.MaxAttempts != 5 {
-			t.Fatalf("expected 5 attempts, got %d", opts.MaxAttempts)
+		if opts.MaxAttempts != 5 || opts.Concurrency != 8 {
+			t.Fatalf("expected 5 attempts and 8 concurrent reads, got %+v", opts)
 		}
 	})
 
 	t.Run("unset config file settings keep the flag values", func(t *testing.T) {
-		opts := &vaultOptions{MaxAttempts: 2}
+		opts := &vaultOptions{MaxAttempts: 2, Concurrency: 1}
 		opts.applyConfig(vaultConfig{})
 
-		if opts.MaxAttempts != 2 {
-			t.Fatalf("expected the flag value to be kept, got %d", opts.MaxAttempts)
+		if opts.MaxAttempts != 2 || opts.Concurrency != 1 {
+			t.Fatalf("expected flag values to be kept, got %+v", opts)
+		}
+	})
+}
+
+func TestFetchSecrets(t *testing.T) {
+	keys := []string{"a", "b", "c", "d", "e", "f", "g", "h"}
+
+	t.Run("returns the value of every key", func(t *testing.T) {
+		values, err := fetchSecrets(keys, 3, func(key string) (string, error) {
+			return "value-" + key, nil
+		})
+		if err != nil {
+			t.Fatalf("expected no error, got %v", err)
+		}
+		if len(values) != len(keys) {
+			t.Fatalf("expected %d values, got %d", len(keys), len(values))
+		}
+		for _, key := range keys {
+			if values[key] != "value-"+key {
+				t.Fatalf("expected value-%s for %s, got %q", key, key, values[key])
+			}
+		}
+	})
+
+	t.Run("reads up to the concurrency limit at once", func(t *testing.T) {
+		var inFlight, maxInFlight atomic.Int32
+		_, err := fetchSecrets(keys, 3, func(key string) (string, error) {
+			n := inFlight.Add(1)
+			defer inFlight.Add(-1)
+			for {
+				seen := maxInFlight.Load()
+				if n <= seen || maxInFlight.CompareAndSwap(seen, n) {
+					break
+				}
+			}
+			time.Sleep(20 * time.Millisecond)
+			return key, nil
+		})
+		if err != nil {
+			t.Fatalf("expected no error, got %v", err)
+		}
+		if maxInFlight.Load() != 3 {
+			t.Fatalf("expected 3 reads in flight at most and at some point, got %d", maxInFlight.Load())
+		}
+	})
+
+	t.Run("returns the first error and starts no further reads", func(t *testing.T) {
+		failure := errors.New("context deadline exceeded")
+		var calls atomic.Int32
+		_, err := fetchSecrets(keys, 1, func(key string) (string, error) {
+			calls.Add(1)
+			return "", failure
+		})
+		if !errors.Is(err, failure) {
+			t.Fatalf("expected %v, got %v", failure, err)
+		}
+		if calls.Load() != 1 {
+			t.Fatalf("expected 1 read, got %d", calls.Load())
+		}
+	})
+
+	t.Run("treats a limit below one as one read at a time", func(t *testing.T) {
+		var inFlight, maxInFlight atomic.Int32
+		_, err := fetchSecrets(keys[:3], 0, func(key string) (string, error) {
+			n := inFlight.Add(1)
+			defer inFlight.Add(-1)
+			if n > maxInFlight.Load() {
+				maxInFlight.Store(n)
+			}
+			time.Sleep(5 * time.Millisecond)
+			return key, nil
+		})
+		if err != nil || maxInFlight.Load() != 1 {
+			t.Fatalf("expected serial reads, got max %d in flight and %v", maxInFlight.Load(), err)
 		}
 	})
 }

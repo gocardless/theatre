@@ -51,3 +51,18 @@ This applies to the login and to every secret read, and overrides
 `--vault-max-attempts`. Permission errors and missing secrets are not retried.
 The client waits about 1s, 2s, 3s, ... between attempts, with jitter. Each failed
 attempt is logged as `vault_request.attempt_failed`.
+
+### Reading secrets in parallel
+
+Secrets are read one at a time by default, so a container start takes the
+number of secrets times Vault's response time. An application with many
+secrets can read several at once from its config file:
+
+```yaml
+vault:
+  concurrency: 8   # secrets read from Vault at the same time
+```
+
+This overrides `--vault-concurrency`. Higher values shorten container starts
+but send bursts of requests to Vault, so keep them modest. Once a read fails
+(after its attempts), no further reads start and the container exits.

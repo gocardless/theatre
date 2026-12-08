@@ -31,3 +31,21 @@ application environments. It:
   convenience
 - Runs the command providing the fetched secrets in the processes environment
 
+
+### Retrying Vault requests
+
+By default each Vault request (the login and every secret read) is attempted
+once, and any error aborts the container start. An application can opt in to
+retries from its own config file, since the flags are set cluster-wide by the
+secrets injector webhook:
+
+```yaml
+environment:
+  SOME_SECRET: vault:some-secret/2024010100
+vault:
+  max_attempts: 5     # attempts per Vault request, each with its own --vault-http-timeout
+  retry_backoff: 2s   # wait before the first retry, doubling after each further retry
+```
+
+Values set here override `--vault-max-attempts` and `--vault-retry-backoff`.
+Retries are logged as `vault_login_request.retry` and `vault_kv_request.retry`.

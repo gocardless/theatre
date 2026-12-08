@@ -88,6 +88,23 @@ func mainError(ctx context.Context, command string) (err error) {
 	// for secret data. Once in possession of this secret data, set the environment
 	// variables and provision secret data to the filesystem as required.
 	case exec.FullCommand():
+		// Load the config file first: its vault settings also apply to the login request.
+		var config Config
+		if *execConfigFile != "" {
+			logger.Info(
+				fmt.Sprintf("loading config from %s", *execConfigFile),
+				"event", "config.load",
+				"file_path", *execConfigFile,
+			)
+
+			config, err = loadConfigFromFile(*execConfigFile)
+			if err != nil {
+				return err
+			}
+
+			execVaultOptions.applyConfig(config.Vault)
+		}
+
 		if execVaultOptions.Token == "" {
 			serviceAccountToken, err := getKubernetesToken(*execServiceAccountTokenFile)
 			if err != nil {
@@ -117,23 +134,10 @@ func mainError(ctx context.Context, command string) (err error) {
 			env[nameValue[0]] = nameValue[1]
 		}
 
-		if *execConfigFile != "" {
-			logger.Info(
-				fmt.Sprintf("loading config from %s", *execConfigFile),
-				"event", "config.load",
-				"file_path", *execConfigFile,
-			)
-
-			config, err := loadConfigFromFile(*execConfigFile)
-			if err != nil {
-				return err
-			}
-
-			// Load all the values from our config, which will now override what is set in the
-			// environment variables of the current process
-			for key, value := range config.Environment {
-				env[key] = value
-			}
+		// Load all the values from our config, which will now override what is set in the
+		// environment variables of the current process
+		for key, value := range config.Environment {
+			env[key] = value
 		}
 
 		var (
@@ -384,7 +388,7 @@ func newVaultOptions(cmd *kingpin.CmdClause) *vaultOptions {
 	cmd.Flag("vault-insecure-skip-verify", "Skip TLS certificate verification when connecting to Vault").Default("false").BoolVar(&opt.InsecureSkipVerify)
 	cmd.Flag("vault-path-prefix", "Path prefix to read Vault secret from").Default("").StringVar(&opt.PathPrefix)
 	cmd.Flag("vault-http-timeout", "Timeout in seconds when making requests to vault").Default("2s").DurationVar(&opt.Timeout)
-	cmd.Flag("vault-max-attempts", "Attempts per Vault request (login or secret read) before giving up; each attempt gets its own vault-http-timeout").Default("3").IntVar(&opt.MaxAttempts)
+	cmd.Flag("vault-max-attempts", "Attempts per Vault request (login or secret read) before giving up; each attempt gets its own vault-http-timeout").Default("1").IntVar(&opt.MaxAttempts)
 	cmd.Flag("vault-retry-backoff", "Wait before the first retry of a failed Vault request, doubling on each further retry").Default("1s").DurationVar(&opt.RetryBackoff)
 
 	return opt
@@ -518,6 +522,24 @@ func (o *vaultOptions) Login(jwt string) (string, error) {
 // developers to include this file within their applications.
 type Config struct {
 	Environment environment `yaml:"environment"`
+	Vault       vaultConfig `yaml:"vault"`
+}
+
+// vaultConfig lets an application tune how theatre-secrets talks to Vault from its own
+// config file. The flags are set cluster-wide by the secrets injector webhook, so this is
+// the only per-workload control. Unset values keep the flag values.
+type vaultConfig struct {
+	MaxAttempts  int           `yaml:"max_attempts"`
+	RetryBackoff time.Duration `yaml:"retry_backoff"`
+}
+
+func (o *vaultOptions) applyConfig(c vaultConfig) {
+	if c.MaxAttempts > 0 {
+		o.MaxAttempts = c.MaxAttempts
+	}
+	if c.RetryBackoff > 0 {
+		o.RetryBackoff = c.RetryBackoff
+	}
 }
 
 func loadConfigFromFile(configFile string) (Config, error) {

@@ -2,6 +2,8 @@ package main
 
 import (
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -82,6 +84,61 @@ func TestRetry(t *testing.T) {
 
 		if calls != 1 {
 			t.Fatalf("expected 1 call, got %d", calls)
+		}
+	})
+}
+
+func TestLoadConfigFromFileVaultSettings(t *testing.T) {
+	write := func(t *testing.T, content string) string {
+		t.Helper()
+		path := filepath.Join(t.TempDir(), "config.yaml")
+		if err := os.WriteFile(path, []byte(content), 0600); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+
+	t.Run("reads retry settings from the vault block", func(t *testing.T) {
+		cfg, err := loadConfigFromFile(write(t, "environment:\n  FOO: bar\nvault:\n  max_attempts: 5\n  retry_backoff: 2s\n"))
+		if err != nil {
+			t.Fatalf("expected no error, got %v", err)
+		}
+		if cfg.Vault.MaxAttempts != 5 || cfg.Vault.RetryBackoff != 2*time.Second {
+			t.Fatalf("expected 5 attempts and 2s backoff, got %+v", cfg.Vault)
+		}
+	})
+
+	t.Run("leaves retry settings unset without a vault block", func(t *testing.T) {
+		cfg, err := loadConfigFromFile(write(t, "environment:\n  FOO: bar\n"))
+		if err != nil {
+			t.Fatalf("expected no error, got %v", err)
+		}
+		if cfg.Vault != (vaultConfig{}) {
+			t.Fatalf("expected empty vault settings, got %+v", cfg.Vault)
+		}
+	})
+}
+
+func TestVaultOptionsApplyConfig(t *testing.T) {
+	flagDefaults := func() *vaultOptions {
+		return &vaultOptions{MaxAttempts: 1, RetryBackoff: time.Second}
+	}
+
+	t.Run("config file settings override the flags", func(t *testing.T) {
+		opts := flagDefaults()
+		opts.applyConfig(vaultConfig{MaxAttempts: 5, RetryBackoff: 2 * time.Second})
+
+		if opts.MaxAttempts != 5 || opts.RetryBackoff != 2*time.Second {
+			t.Fatalf("expected 5 attempts and 2s backoff, got %d and %s", opts.MaxAttempts, opts.RetryBackoff)
+		}
+	})
+
+	t.Run("unset config file settings keep the flag values", func(t *testing.T) {
+		opts := flagDefaults()
+		opts.applyConfig(vaultConfig{})
+
+		if opts.MaxAttempts != 1 || opts.RetryBackoff != time.Second {
+			t.Fatalf("expected flag values to be kept, got %d and %s", opts.MaxAttempts, opts.RetryBackoff)
 		}
 	})
 }

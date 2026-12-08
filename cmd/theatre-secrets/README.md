@@ -34,18 +34,20 @@ application environments. It:
 
 ### Retrying Vault requests
 
-By default each Vault request (the login and every secret read) is attempted
-once, and any error aborts the container start. An application can opt in to
-retries from its own config file, since the flags are set cluster-wide by the
-secrets injector webhook:
+The Vault client retries connection errors and 5xx responses up to twice, but
+by default `--vault-http-timeout` is one deadline for all of those attempts. A
+slow first attempt uses it up, and the error aborts the container start. An
+application can opt in to a timeout per attempt from its own config file, since
+the flags are set cluster-wide by the secrets injector webhook:
 
 ```yaml
 environment:
   SOME_SECRET: vault:some-secret/2024010100
 vault:
-  max_attempts: 5     # attempts per Vault request, each with its own --vault-http-timeout
-  retry_backoff: 2s   # wait before the first retry, doubling after each further retry
+  max_attempts: 5 # attempts per Vault request, each with its own --vault-http-timeout
 ```
 
-Values set here override `--vault-max-attempts` and `--vault-retry-backoff`.
-Retries are logged as `vault_login_request.retry` and `vault_kv_request.retry`.
+This applies to the login and to every secret read, and overrides
+`--vault-max-attempts`. Permission errors and missing secrets are not retried.
+The client waits about 1s, 2s, 3s, ... between attempts, with jitter. Each failed
+attempt is logged as `vault_request.attempt_failed`.

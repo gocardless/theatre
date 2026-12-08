@@ -206,23 +206,17 @@ func mainError(ctx context.Context, command string) (err error) {
 		for key := range keysToFetch {
 			path := path.Join(execVaultOptions.PathPrefix, key)
 
-			var resp *api.Secret
-			err := retry(execVaultOptions.MaxAttempts, execVaultOptions.RetryBackoff, logRetry("vault_kv_request.retry", "path", path), func() error {
-				start := time.Now()
-				var readErr error
-				resp, readErr = client.Logical().Read(path)
+			start := time.Now()
+			resp, err := client.Logical().Read(path)
 
-				// Use verbosity 1, which is equal to debug level
-				logger.V(1).Info(
-					"vault request finished",
-					"event", "vault_kv_request.finished",
-					"path", path,
-					"duration", time.Since(start).Seconds(),
-					"outcome", outcome(readErr),
-				)
-
-				return readErr
-			})
+			// Use verbosity 1, which is equal to debug level
+			logger.V(1).Info(
+				"vault request finished",
+				"event", "vault_kv_request.finished",
+				"path", path,
+				"duration", time.Since(start).Seconds(),
+				"outcome", outcome(err),
+			)
 
 			if err != nil {
 				return errors.Wrap(err, "failed to retrieve secret value from Vault")
@@ -374,7 +368,6 @@ type vaultOptions struct {
 	PathPrefix            string
 	Timeout               time.Duration
 	MaxAttempts           int
-	RetryBackoff          time.Duration
 }
 
 func newVaultOptions(cmd *kingpin.CmdClause) *vaultOptions {
@@ -388,8 +381,7 @@ func newVaultOptions(cmd *kingpin.CmdClause) *vaultOptions {
 	cmd.Flag("vault-insecure-skip-verify", "Skip TLS certificate verification when connecting to Vault").Default("false").BoolVar(&opt.InsecureSkipVerify)
 	cmd.Flag("vault-path-prefix", "Path prefix to read Vault secret from").Default("").StringVar(&opt.PathPrefix)
 	cmd.Flag("vault-http-timeout", "Timeout in seconds when making requests to vault").Default("2s").DurationVar(&opt.Timeout)
-	cmd.Flag("vault-max-attempts", "Attempts per Vault request (login or secret read) before giving up; each attempt gets its own vault-http-timeout").Default("1").IntVar(&opt.MaxAttempts)
-	cmd.Flag("vault-retry-backoff", "Wait before the first retry of a failed Vault request, doubling on each further retry").Default("1s").DurationVar(&opt.RetryBackoff)
+	cmd.Flag("vault-max-attempts", "Attempts per Vault request (login or secret read), each with its own vault-http-timeout; 0 keeps the Vault client default of up to 3 attempts within one vault-http-timeout").Default("0").IntVar(&opt.MaxAttempts)
 
 	return opt
 }
@@ -413,6 +405,16 @@ func (o *vaultOptions) Client() (*api.Client, error) {
 		transport.TLSClientConfig = nil
 	}
 
+	// The Vault client retries connection errors and 5xx responses, but cfg.Timeout is a
+	// single deadline for all of its attempts, so a slow first attempt leaves no time for
+	// a retry. With MaxAttempts set, the timeout applies to each attempt instead.
+	if o.MaxAttempts > 0 {
+		cfg.Timeout = 0
+		cfg.HttpClient.Timeout = o.Timeout
+		cfg.MaxRetries = o.MaxAttempts - 1
+		cfg.HttpClient.Transport = logFailedAttempts{next: transport}
+	}
+
 	client, err := api.NewClient(cfg)
 	if err != nil {
 		return nil, errors.Wrap(err, "failed to create vault client")
@@ -433,39 +435,30 @@ func (o *vaultOptions) Decorate(logger logr.Logger) logr.Logger {
 	)
 }
 
-// retry calls fn up to attempts times, waiting backoff before the first retry and
-// doubling the wait each time after that. It returns nil on the first success, or the
-// last error. A single slow Vault response used to abort the whole container start;
-// retrying gives each attempt a fresh timeout instead.
-func retry(attempts int, backoff time.Duration, onRetry func(attempt int, err error), fn func() error) error {
-	if attempts < 1 {
-		attempts = 1
-	}
-
-	var err error
-	for attempt := 1; attempt <= attempts; attempt++ {
-		if err = fn(); err == nil {
-			return nil
-		}
-
-		if attempt < attempts {
-			if onRetry != nil {
-				onRetry(attempt, err)
-			}
-			time.Sleep(backoff * time.Duration(1<<(attempt-1)))
-		}
-	}
-
-	return err
+// logFailedAttempts logs every Vault request attempt that errors or gets a 5xx response,
+// which are the attempts the Vault client retries.
+type logFailedAttempts struct {
+	next http.RoundTripper
 }
 
-func logRetry(event string, keysAndValues ...interface{}) func(attempt int, err error) {
-	return func(attempt int, err error) {
-		logger.Info(
-			"retrying vault request",
-			append([]interface{}{"event", event, "attempt", attempt, "error", err.Error()}, keysAndValues...)...,
-		)
+func (t logFailedAttempts) RoundTrip(req *http.Request) (*http.Response, error) {
+	start := time.Now()
+	resp, err := t.next.RoundTrip(req)
+
+	keysAndValues := []interface{}{
+		"event", "vault_request.attempt_failed",
+		"path", req.URL.Path,
+		"duration", time.Since(start).Seconds(),
 	}
+
+	switch {
+	case err != nil:
+		logger.Info("vault request attempt failed", append(keysAndValues, "error", err.Error())...)
+	case resp.StatusCode >= 500:
+		logger.Info("vault request attempt failed", append(keysAndValues, "status", resp.StatusCode)...)
+	}
+
+	return resp, err
 }
 
 // Login uses the kubernetes service account token to authenticate against the Vault
@@ -484,22 +477,16 @@ func (o *vaultOptions) Login(jwt string) (string, error) {
 		"role": o.AuthBackendRole,
 	})
 
-	var resp *api.Response
-	err = retry(o.MaxAttempts, o.RetryBackoff, logRetry("vault_login_request.retry"), func() error {
-		start := time.Now()
-		var loginErr error
-		resp, loginErr = client.RawRequest(req)
+	start := time.Now()
+	resp, err := client.RawRequest(req)
 
-		// Use verbosity 1, which is equal to debug level
-		logger.V(1).Info(
-			"Vault login finished",
-			"event", "vault_login_request.finished",
-			"duration", time.Since(start).Seconds(),
-			"outcome", outcome(loginErr),
-		)
-
-		return loginErr
-	})
+	// Use verbosity 1, which is equal to debug level
+	logger.V(1).Info(
+		"Vault login finished",
+		"event", "vault_login_request.finished",
+		"duration", time.Since(start).Seconds(),
+		"outcome", outcome(err),
+	)
 
 	if err != nil {
 		return "", errors.Wrap(err, "failed to perform login POST request against Vault auth backend mount")
@@ -529,16 +516,12 @@ type Config struct {
 // config file. The flags are set cluster-wide by the secrets injector webhook, so this is
 // the only per-workload control. Unset values keep the flag values.
 type vaultConfig struct {
-	MaxAttempts  int           `yaml:"max_attempts"`
-	RetryBackoff time.Duration `yaml:"retry_backoff"`
+	MaxAttempts int `yaml:"max_attempts"`
 }
 
 func (o *vaultOptions) applyConfig(c vaultConfig) {
 	if c.MaxAttempts > 0 {
 		o.MaxAttempts = c.MaxAttempts
-	}
-	if c.RetryBackoff > 0 {
-		o.RetryBackoff = c.RetryBackoff
 	}
 }
 
